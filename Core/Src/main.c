@@ -158,12 +158,6 @@ const osSemaphoreAttr_t PR_RX_Compl_Sem_attributes = {
   .name = "PR_RX_Compl_Sem"
 };
 
-/* Описания для UART4_CMD_RX_Sem */
-osSemaphoreId_t UART4_CMD_RX_SemHandle;
-const osSemaphoreAttr_t UART4_CMD_RX_Sem_attributes = {
-  .name = "UART4_CMD_RX_Sem"
-};
-
 /* Описания для UART4_RX_Event_Sem */
 osSemaphoreId_t UART4_RX_Event_SemHandle;
 const osSemaphoreAttr_t UART4_RX_Event_Sem_attributes = {
@@ -374,9 +368,6 @@ int main(void)
 
   /* creation of PR_RX_Compl_Sem */
   PR_RX_Compl_SemHandle = osSemaphoreNew(1, 0, &PR_RX_Compl_Sem_attributes);
-
-  /* creation of UART4_CMD_RX_Sem */
-  UART4_CMD_RX_SemHandle = osSemaphoreNew(1, 0, &UART4_CMD_RX_Sem_attributes);
 
   /* creation of UART4_RX_Event_Sem */
   UART4_RX_Event_SemHandle = osSemaphoreNew(1, 0, &UART4_RX_Event_Sem_attributes);

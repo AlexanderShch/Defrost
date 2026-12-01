@@ -12,6 +12,8 @@
 #include "DefrostControl.h"
 #include "version.h"
 #include "ButtonEvents.hpp"
+#include "FreeRTOS.h"
+#include "queue.h"
 #include <string.h>
 #include <gui/model/model.hpp>
 
@@ -20,39 +22,54 @@
 extern "C" {
 extern UART_HandleTypeDef huart4;  // UART для связи с сервером
 extern osSemaphoreId_t PR_TX_Compl_SemHandle;  // завершение передачи (UART4)
-extern osSemaphoreId_t UART4_CMD_RX_SemHandle;  // завершение приёма сервера (UART4)
 extern osSemaphoreId_t ServerResponseReceived_SemHandle;  // ответ на телеметрию получен (DATA_OK/DATA_FALSE)
 extern SENSOR_typedef_t Sensor_array[SQ];  // массив датчиков
 }
 // TimeFromStart объявлен в Data.hpp (C++), определение в Data.cpp.
 
 // Буферы для приема команд
-// One SEND_STATE owns one optional log snapshot until DATA_OK or timeout.
-static bool s_requestTagged = false;
-static uint64_t s_requestId = 0;
-static bool s_stateTagged = false;
-static uint64_t s_stateRequestId = 0;
+// Один SEND_STATE владеет одним необязательным снимком журнала до DATA_OK или таймаута.
+static bool s_requestTagged = false;    // флагTagged - это флаг, который используется для идентификации запроса
+static uint64_t s_requestId = 0;    // идентификатор запроса
+static bool s_stateTagged = false;    // флагTagged - это флаг, который используется для идентификации состояния
+static uint64_t s_stateRequestId = 0;    // идентификатор запроса состояния
 static bool s_stateAwaitingAck = false;
-static bool s_stateNeedsLog = false;
-static uint32_t s_stateRequestedAt = 0;
-static ControlLogPayload_t s_stateLog = {};
-static uint8_t RX_CMD_Buffer[CMD_MAX_LENGTH];
-static uint8_t TX_Response_Buffer[CMD_MAX_LENGTH];
-static volatile uint16_t RX_ReceivedSize = 0;  // Размер полученных данных
+static bool s_stateNeedsLog = false;    // флаг необходимости логирования
+static uint32_t s_stateRequestedAt = 0;    // время запроса состояния
+static ControlLogPayload_t s_stateLog = {};    // логирование состояния
+// IDLE может завершить сразу две команды. DMA пишет только в эту запись,
+// а очередь FreeRTOS копирует и байты, и длину до следующего запуска DMA.
+struct CommandRxBlock {
+    uint16_t length;    // длина блока в байтах
+    uint32_t receivedAt; // Момент завершения блока, независимо от задержки задачи.
+    uint32_t sequence;   // Пропуск блока запрещает склеивать байты по разные стороны потери.
+    uint8_t bytes[2u * CMD_MAX_LENGTH];    // буфер для приема данных
+};
+static CommandRxBlock dmaBlock;    // блок для приема данных через DMA
+static constexpr unsigned rxDepth = 4;    // глубина очереди приема
+static StaticQueue_t rxQueueControl;    // контрольная структура очереди приема
+static uint8_t rxQueueStorage[rxDepth * sizeof(CommandRxBlock)];    // буфер для очереди приема
+static QueueHandle_t rxQueue;    // очередь приема
+static volatile uint32_t rxDroppedBlocks; // Переполнение очереди или неверный размер от HAL.
+static uint32_t rxSequence;
+static uint8_t commandAssembly[CMD_MAX_LENGTH]; // Незавершённый кадр принадлежит только задаче приёма.
+static uint16_t commandAssemblySize;
+static uint32_t previousBlockTick, previousBlockSequence;
+static uint8_t TX_Response_Buffer[CMD_MAX_LENGTH];    // буфер для отправки ответа
 
 // Защита: при обработке команды приоритизируем команды над низкоприоритетной телеметрией.
-static volatile uint8_t g_commandReceiverHandling = 0;
+static volatile uint8_t g_commandReceiverHandling = 0;    // флаг обработки команды
 
 // Аудит последней команды (диагностика для сервера).
-static volatile uint8_t g_lastCmdType = 0;
-static volatile uint8_t g_lastCmdCode = 0;
-static volatile uint16_t g_lastCmdDeviceTimeSec = 0;
+static volatile uint8_t g_lastCmdType = 0;    // тип последней команды
+static volatile uint8_t g_lastCmdCode = 0;    // код последней команды
+static volatile uint16_t g_lastCmdDeviceTimeSec = 0;    // время устройства последней команды
 static volatile uint8_t g_lastCmdAckSent = 0;
-static volatile uint8_t g_lastCmdStatus = CMD_STATUS_OK;
+static volatile uint8_t g_lastCmdStatus = CMD_STATUS_OK;    // статус последней команды
 
-static volatile uint8_t g_currentCmdType = 0;
-static volatile uint8_t g_currentCmdCode = 0;
-static volatile uint8_t g_currentCmdSkipAudit = 0;
+static volatile uint8_t g_currentCmdType = 0;    // тип текущей команды 
+static volatile uint8_t g_currentCmdCode = 0;    // код текущей команды
+static volatile uint8_t g_currentCmdSkipAudit = 0;    // флаг пропуска аудита текущей команды
 
 static void WaitForUart4TxLineIdle(uint32_t timeoutMs)
 {
@@ -133,27 +150,27 @@ void CommandReceiver_Init(void)
     // КРИТИЧНО: ПЕРВЫМ ДЕЙСТВИЕМ устанавливаем режим приёма (DE = 0)
     // Это гарантирует правильное состояние после любого сброса системы
     // ═══════════════════════════════════════════════════════════════════════════
-    HAL_GPIO_WritePin(PROG_MASTER_DE_GPIO_Port, PROG_MASTER_DE_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(PROG_MASTER_DE_GPIO_Port, PROG_MASTER_DE_Pin, GPIO_PIN_RESET);    // установка режима приёма
     
     // ═══════════════════════════════════════════════════════════════════════════
     // ПРИМЕЧАНИЕ: бит _Alr управляется алгоритмом аварийной индикации
     // ═══════════════════════════════════════════════════════════════════════════
     
     // Очистка буферов
-    memset(RX_CMD_Buffer, 0, CMD_MAX_LENGTH);
-    memset(TX_Response_Buffer, 0, CMD_MAX_LENGTH);
+    rxQueue = xQueueCreateStatic(rxDepth, sizeof(CommandRxBlock), rxQueueStorage, &rxQueueControl);    // создание очереди приема
+    memset(TX_Response_Buffer, 0, CMD_MAX_LENGTH);    // очистка буфера отправки
     
     // Сброс статистики
-    memset(&commandStats, 0, sizeof(CommandStats_t));
+    memset(&commandStats, 0, sizeof(CommandStats_t));    // очистка статистики
     
     // Запускаем первый цикл приёма данных.
     // После получения данных и события IDLE прерывание автоматически перезапустит приём.
     // Получается непрерывный цикл: приём → IDLE → прерывание → перезапуск → приём.
-    UART4_SetOwner_Server();
-    HAL_UARTEx_ReceiveToIdle_DMA(&huart4, RX_CMD_Buffer, CMD_MAX_LENGTH);
+    UART4_SetOwner_Server();    // установка владельца UART4
+    HAL_UARTEx_ReceiveToIdle_DMA(&huart4, dmaBlock.bytes, sizeof(dmaBlock.bytes));    // прием данных через DMA
     
     // Отключаем прерывание половины приема
-    __HAL_DMA_DISABLE_IT(huart4.hdmarx, DMA_IT_HT);
+    __HAL_DMA_DISABLE_IT(huart4.hdmarx, DMA_IT_HT);    // отключение прерывания половины приема
 }
 
 /*
@@ -908,118 +925,15 @@ CommandStatus_t CommandReceiver_ProcessCommand(Command_t *cmd)
     return status;
 }
 
-/*
- * Функция: CommandReceiver_ReceiveCommand
- * Описание: Надежный прием команды от сервера с проверкой целостности
- * Параметры:
- *   - cmd: указатель на структуру команды для заполнения
- * Возвращает: статус приема команды
- */
-CommandStatus_t CommandReceiver_ReceiveCommand(Command_t *cmd)
-{
-    HAL_StatusTypeDef halStatus;
-    osStatus_t semStatus;
-    
-        // Очистка буфера приема
-        memset(RX_CMD_Buffer, 0, CMD_MAX_LENGTH);
-        
-    // Сначала принимаем заголовок команды (3 байта)
-    halStatus = HAL_UART_Receive_DMA(&huart4, RX_CMD_Buffer, CMD_HEADER_SIZE);
-    
-    if (halStatus != HAL_OK)
-    {
-        return CMD_STATUS_TIMEOUT;
-    }
-    
-    // Ждем получения заголовка
-    semStatus = osSemaphoreAcquire(UART4_CMD_RX_SemHandle, 1000); // 1 секунда на заголовок
-    
-    if (semStatus != osOK)
-    {
-        HAL_UART_AbortReceive_IT(&huart4);
-        return CMD_STATUS_TIMEOUT;
-    }
-    
-    // Парсим заголовок
-    cmd->commandType = RX_CMD_Buffer[0];
-    cmd->commandCode = RX_CMD_Buffer[1];
-    cmd->dataLength = RX_CMD_Buffer[2];
-    
-    // Проверяем корректность длины данных
-    if (cmd->dataLength > CMD_MAX_DATA_LENGTH)
-    {
-        HAL_UART_AbortReceive_IT(&huart4);
-        return CMD_STATUS_INVALID_LENGTH;
-    }
-    
-    // Если есть данные, принимаем их
-    if (cmd->dataLength > 0)
-    {
-        halStatus = HAL_UART_Receive_DMA(&huart4, &RX_CMD_Buffer[CMD_HEADER_SIZE], cmd->dataLength);
-        
-        if (halStatus != HAL_OK)
-        {
-            return CMD_STATUS_TIMEOUT;
-        }
-        
-        // Ждем получения данных
-        semStatus = osSemaphoreAcquire(UART4_CMD_RX_SemHandle, 2000); // 2 секунды на данные
-        
-        if (semStatus != osOK)
-        {
-            HAL_UART_AbortReceive_IT(&huart4);
-            return CMD_STATUS_TIMEOUT;
-        }
-        
-        // Копируем данные в структуру команды
-        memcpy(cmd->data, &RX_CMD_Buffer[CMD_HEADER_SIZE], cmd->dataLength);
-    }
-    
-    // Принимаем CRC (2 байта)
-    halStatus = HAL_UART_Receive_DMA(&huart4, &RX_CMD_Buffer[CMD_HEADER_SIZE + cmd->dataLength], CMD_CRC_SIZE);
-    
-    if (halStatus != HAL_OK)
-    {
-        return CMD_STATUS_TIMEOUT;
-    }
-    
-    // Ждем получения CRC
-    semStatus = osSemaphoreAcquire(UART4_CMD_RX_SemHandle, 1000); // 1 секунда на CRC
-    
-    if (semStatus != osOK)
-    {
-        HAL_UART_AbortReceive_IT(&huart4);
-        return CMD_STATUS_TIMEOUT;
-    }
-    
-    // Извлекаем CRC
-    cmd->crc = RX_CMD_Buffer[CMD_HEADER_SIZE + cmd->dataLength] | 
-               (RX_CMD_Buffer[CMD_HEADER_SIZE + cmd->dataLength + 1] << 8);
-    
-    // Проверяем CRC
-    uint16_t totalLength = CMD_HEADER_SIZE + cmd->dataLength;
-    if (MB_GetCRC((volatile uint8_t*)RX_CMD_Buffer, totalLength) != cmd->crc)
-    {
-        return CMD_STATUS_CRC_ERROR;
-    }
-    
-    return CMD_STATUS_OK;
-}
-
-/*
- * Функция: CommandReceiver_ProcessReceivedData
- * Описание: Обработка полученных данных из прерывания UART
- * Параметры:
- *   - receivedSize: количество полученных байт
- */
-void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
+// Разбирает один кадр из копии задачи. При нарушении границы или CRC
+// оставшиеся байты этого блока нельзя безопасно трактовать как следующую команду.
+static bool ProcessCommandFrame(uint8_t* localBuffer, uint16_t receivedSize)
 {
     s_requestTagged = false;
     s_requestId = 0;
-    if (receivedSize > CMD_MAX_LENGTH) return;
+    if (receivedSize > CMD_MAX_LENGTH) return false;
     Command_t receivedCommand;      // структура для хранения команды
     CommandStatus_t cmdStatus;      // статус обработки команды
-    static uint8_t localBuffer[CMD_MAX_LENGTH];  // static для экономии стека
 
     g_commandReceiverHandling = 1;  // устанавливаем флаг обработки команды
     g_currentCmdSkipAudit = 0;      // сбрасываем флаг пропуска аудита
@@ -1027,14 +941,6 @@ void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
     // КРИТИЧНО: Инициализируем структуру команды нулями
     // чтобы избежать случайных значений в неиспользуемых полях
     memset(&receivedCommand, 0, sizeof(Command_t));
-    
-    // КРИТИЧНО: Копируем данные из RX_CMD_Buffer в локальный буфер
-    // чтобы защититься от перезаписи при следующем приеме
-    memcpy(localBuffer, RX_CMD_Buffer, receivedSize);
-    
-    // Сразу очищаем буфер приема, чтобы минимизировать риск потери данных
-    // при быстром следующем приеме (DMA уже перезапущен в прерывании)
-    memset(RX_CMD_Buffer, 0, CMD_MAX_LENGTH);
     
     // Увеличиваем счетчик полученных команд
     commandStats.totalCommandsReceived++;
@@ -1044,7 +950,7 @@ void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
     {
         commandStats.invalidCommands++;
         g_commandReceiverHandling = 0;
-        return;
+        return false;
     }
     
     // Парсим заголовок команды из локального буфера
@@ -1066,7 +972,7 @@ void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
     {
         commandStats.invalidCommands++;
         g_commandReceiverHandling = 0;
-        return;  // Игнорируем фантомную команду, не отправляем ответ
+        return false;  // Игнорируем фантомную команду, не отправляем ответ
     }
     
     // Проверяем корректность длины данных
@@ -1074,7 +980,7 @@ void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
     {
         commandStats.invalidCommands++;
         g_commandReceiverHandling = 0;
-        return;
+        return false;
     }
     
     // Проверяем общую длину сообщения
@@ -1083,7 +989,7 @@ void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
     {
         commandStats.invalidCommands++;
         g_commandReceiverHandling = 0;
-        return;
+        return false;
     }
     // Копируем данные
     if (receivedCommand.dataLength > 0)
@@ -1110,19 +1016,19 @@ void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
         
         CommandReceiver_SendResponse(&response);
         g_commandReceiverHandling = 0;
-        return;
+        return false;
     }
     
-    // Validate the wire CRC before trusting or extracting the request identifier.
+    // Проверяем CRC линии перед доверянием или извлечением идентификатора запроса.
     if (receivedCommand.commandType & 0x80u) {
-        if (receivedCommand.dataLength < 8u) { g_commandReceiverHandling = 0; return; }
+        if (receivedCommand.dataLength < 8u) { g_commandReceiverHandling = 0; return false; }    // проверка минимальной длины данных
         memcpy(&s_requestId, receivedCommand.data, 8);
-        if (!s_requestId) { g_commandReceiverHandling = 0; return; }
-        s_requestTagged = true;
-        receivedCommand.commandType &= 0x7fu;
-        receivedCommand.dataLength -= 8u;
-        memmove(receivedCommand.data, receivedCommand.data + 8, receivedCommand.dataLength);
-        g_currentCmdType = receivedCommand.commandType;
+        if (!s_requestId) { g_commandReceiverHandling = 0; return false; }    // проверка идентификатора запроса
+        s_requestTagged = true;    // установка флагаTagged
+        receivedCommand.commandType &= 0x7fu;    // очистка бита 7
+        receivedCommand.dataLength -= 8u;    // уменьшение длины данных
+        memmove(receivedCommand.data, receivedCommand.data + 8, receivedCommand.dataLength);    // перемещение данных
+        g_currentCmdType = receivedCommand.commandType;    // сохранение типа команды
     }
 
     g_currentCmdSkipAudit = (receivedCommand.commandType == CMD_TYPE_REQUEST && receivedCommand.commandCode == REQ_CMD_GET_CMD_INFO) ? 1 : 0;
@@ -1188,6 +1094,7 @@ void CommandReceiver_ProcessReceivedData(uint16_t receivedSize)
         osDelay(20);
         HAL_NVIC_SystemReset();
     }
+    return true;
 }
 
 uint8_t CommandReceiver_IsHandling(void)
@@ -1202,11 +1109,7 @@ uint8_t CommandReceiver_IsHandling(void)
  */
 void CommandReceiver_RestartReception(void)
 {
-    // ВАЖНО: Не очищаем буфер здесь!
-    // Очистка будет в потоке CommandReceiver_Task после копирования данных
-    
-    // Перезапускаем прием - ждем следующего сообщения до IDLE
-    HAL_UARTEx_ReceiveToIdle_DMA(&huart4, RX_CMD_Buffer, CMD_MAX_LENGTH);
+    HAL_UARTEx_ReceiveToIdle_DMA(&huart4, dmaBlock.bytes, sizeof(dmaBlock.bytes));
     __HAL_DMA_DISABLE_IT(huart4.hdmarx, DMA_IT_HT);
 }
 
@@ -1218,41 +1121,57 @@ void CommandReceiver_RestartReception(void)
  */
 void CommandReceiver_OnDataReceived(uint16_t receivedSize)
 {
-    // Сохраняем размер полученных данных
-    RX_ReceivedSize = receivedSize;
-    
-    // Освобождаем семафор для уведомления потока
-    osSemaphoreRelease(UART4_CMD_RX_SemHandle);
-    
-    // Перезапускаем прием для следующего сообщения
+    BaseType_t wake = pdFALSE;
+    dmaBlock.length = receivedSize;
+    dmaBlock.receivedAt = osKernelGetTickCount();
+    dmaBlock.sequence = ++rxSequence;
+    if (receivedSize == 0 || receivedSize > sizeof(dmaBlock.bytes) || rxQueue == nullptr ||
+        xQueueSendFromISR(rxQueue, &dmaBlock, &wake) != pdPASS) {
+        ++rxDroppedBlocks;
+    }
     CommandReceiver_RestartReception();
+    portYIELD_FROM_ISR(wake);
 }
 
-/*
- * Функция: CommandReceiver_Task
- * Описание: Основная задача приема команд от сервера
- * Параметры:
- *   - argument: параметр задачи (не используется)
- */
+// IDLE завершает порцию UART, а не команду. Хвост кадра сохраняем до следующей
+// порции, а соседние полные кадры разбираем по DataLen. После потери блока или
+// паузы 100 мс старый хвост отбрасываем, чтобы он не поглотил новый запрос.
+static void ProcessCommandBlock(CommandRxBlock& block)
+{
+    const uint32_t assemblyTimeout = (osKernelGetTickFreq() + 9u) / 10u;
+    if (commandAssemblySize != 0u &&
+        (block.sequence != previousBlockSequence + 1u ||
+         (uint32_t)(block.receivedAt - previousBlockTick) >= assemblyTimeout)) {
+        ++commandStats.invalidCommands;
+        commandAssemblySize = 0;
+    }
+    previousBlockTick = block.receivedAt;
+    previousBlockSequence = block.sequence;
+    for (uint16_t offset = 0; offset < block.length; ++offset) {
+        commandAssembly[commandAssemblySize++] = block.bytes[offset];
+        if (commandAssemblySize < CMD_HEADER_SIZE) continue;
+        if (commandAssembly[2] > CMD_MAX_DATA_LENGTH) {
+            ++commandStats.invalidCommands;
+            commandAssemblySize = 0;
+            continue;
+        }
+        const unsigned size = CMD_HEADER_SIZE + commandAssembly[2] + CMD_CRC_SIZE;
+        if (commandAssemblySize == size) {
+            ProcessCommandFrame(commandAssembly, commandAssemblySize);
+            commandAssemblySize = 0;
+        }
+    }
+}
+
+// Единственный потребитель берёт независимую копию. Завершение обработки
+// DATA_OK не изменяет ни очередь, ни длину уже принятого GET_PROCESS_LOG.
 void CommandReceiver_Task(void *argument)
 {
-    CommandReceiver_Init();
-    
-    // Основной цикл задачи - ожидаем получения данных и обрабатываем их
-    while (1)
-    {
-        // Ждем семафор от прерывания о получении данных (таймаут 100 мс)
-        osStatus_t semStatus = osSemaphoreAcquire(UART4_CMD_RX_SemHandle, 100);
-        
-        if (semStatus == osOK && RX_ReceivedSize > 0)
-        {
-            // Обрабатываем полученные данные
-            // (функция копирует данные в локальный буфер и сразу очищает RX_CMD_Buffer)
-            CommandReceiver_ProcessReceivedData(RX_ReceivedSize);
-            
-            // Сбрасываем размер
-            RX_ReceivedSize = 0;
-        }
+    CommandReceiver_Init();    // инициализация приемника команд
+    CommandRxBlock block;    // блок для приема данных
+    for (;;) {
+        if (xQueueReceive(rxQueue, &block, portMAX_DELAY) == pdPASS)    // прием данных из очереди
+            ProcessCommandBlock(block);    // обработка блока
     }
 }
 

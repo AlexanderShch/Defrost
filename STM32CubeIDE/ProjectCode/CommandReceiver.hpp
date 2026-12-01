@@ -126,8 +126,6 @@ CommandStatus_t CommandReceiver_HandleRequest(Command_t *cmd);
 CommandStatus_t CommandReceiver_HandleDeviceControl(Command_t *cmd);
 
 // Вспомогательные функции
-CommandStatus_t CommandReceiver_ReceiveCommand(Command_t *cmd);
-void CommandReceiver_ProcessReceivedData(uint16_t receivedSize);
 void CommandReceiver_RestartReception(void);
 void CommandReceiver_OnDataReceived(uint16_t receivedSize);
 
