@@ -43,7 +43,8 @@ extern unsigned int TimeFromStart;
 static ControlLogPayload_t s_controlLogPayload;
 static_assert(sizeof(ControlLogPayload_t) == 113, "ControlLogPayload_t size must be 113 bytes");
 static_assert(4u + sizeof(ControlLogPayload_t) + 2u <= SERVER_TX_ITEM_SIZE - 2u, "Control log must fit TX queue");
-/* Текущая фаза для ответа по REQ_CMD_GET_DEFROST_GROUP groupId 5 (группа 1 лога). */
+/* Достигнутая фаза текущего цикла: память последовательных переходов и поле лога.
+ * ResetState сбрасывает её только при инициализации/новом запуске. */
 static uint8_t s_lastPhase = 0;
 /* Group 7: verified EEPROM commit followed by live RAM publication. */
 static PlateauParams s_plateauParams = Plateau::Defaults();
@@ -358,17 +359,28 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
  
      enum class Phase : uint8_t
      {
-         WarmUp = 0,   // продукт заметно ниже 0°C
-         Plateau = 1,  // около 0°C, доминирует скрытая теплота
-         Finish = 2,   // выше 0°C, мягкое доведение
+         WarmUp = 0,   // быстрый прогрев до уставки воздуха или прогрева тёплого щупа до −4 °C
+         Plateau = 1,  // прогрев с увлажнением до +1 °C на холодном щупе
+         Finish = 2,   // мягкое доведение холодного щупа до целевой температуры
      };
  
-     static Phase SelectPhase(float fishCold_C)
+     static Phase SelectPhase(float fishHot_C, float fishCold_C,
+                              float supply_C, bool supplyMeasured, bool productTransitionAllowed)
      {
-         // Почему: пороги около 0°C описывают область фазового перехода; держим их явными и легко настраиваемыми.
-         if (fishCold_C < -2.0f) return Phase::WarmUp;
-         if (fishCold_C <  1.0f) return Phase::Plateau;
-         return Phase::Finish;
+         // Фаза запоминается до нового запуска: охлаждение при впрыске и возврат
+         // датчика в расчёт не должны возвращать прежние уставки и ограничения.
+         Phase phase = static_cast<Phase>(s_lastPhase);
+         if (phase == Phase::WarmUp &&
+             ((productTransitionAllowed && fishHot_C >= -4.0f) ||
+              (supplyMeasured && supply_C >= g_defrostParams.supplySet_C[0])))
+         {
+             phase = Phase::Plateau;
+         }
+         // Проверяем независимо: при запуске с уже прогретым продуктом можно
+         // сразу выбрать финиш. Ожидающее подтверждения выпадение щупа не меняет фазу.
+         if (phase == Phase::Plateau && productTransitionAllowed && fishCold_C >= 1.0f)
+             phase = Phase::Finish;
+         return phase;
      }
 
      /** Параметры «только воздух» заданы в минутах; таймеры алгоритма — в секундах. */
@@ -730,6 +742,7 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
  
      static void ResetState()
      {
+       s_lastPhase = static_cast<uint8_t>(Phase::WarmUp); // новый цикл всегда начинает последовательность заново
        s_plateauControl.Reset();
        s_plateauResult = Plateau::Result{};
        // Почему: при (пере)запуске нужны предсказуемые состояния без "хвоста" интегратора/ШИМ-памяти.
@@ -1466,8 +1479,10 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
             return;
         }
 
-         // Почему: выбираем фазу разморозки на основе температуры самой холодной точки продукта.
-         const Phase phase = SelectPhase(fishCold_C);
+         // Переход по воздуху подтверждает реальная подача, а не расчётная
+         // подстановка «возврат + 2 °C» при отказе обоих датчиков подачи.
+         const Phase phase = SelectPhase(fishHot_C, fishCold_C, airIn.T_sup_avg_C,
+             airIn.okL != 0u || airIn.okR != 0u, falloutPending == 0u);
          const Limits lim = GetLimits(phase);
          const Targets tgt = GetTargets(phase);
  
@@ -1705,6 +1720,10 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          {
              phase = SelectPhaseByTime(g.runtimeSeconds);
          }
+         // После кратковременного восстановления и повторного отказа щупов
+         // временное расписание также не должно откатывать уже достигнутую фазу.
+         if (static_cast<uint8_t>(phase) < s_lastPhase)
+             phase = static_cast<Phase>(s_lastPhase);
          const Limits lim  = GetLimits(phase);
          const Targets tgt = GetTargets(phase);
          const float w_ret_target = HumidityRatio_kgkg(airIn.T_ret_C, tgt.returnTargetRH_percent);
