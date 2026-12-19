@@ -23,6 +23,8 @@
  
  #include "Data.hpp"                 // индексы датчиков SQ
  #include "DefrostControl.h"
+#include "ButtonEvents.hpp"
+#include "ColdProbeFallback.hpp"
 #include "PlateauControl.hpp"
 #include "PlateauStorage.hpp"
 #include "EEPROM.hpp"
@@ -39,7 +41,7 @@ extern SENSOR_typedef_t Sensor_array[SQ];
 extern osSemaphoreId_t SensorsReadDone_SemHandle;
 extern unsigned int TimeFromStart;
 
-/* Буфер параметров для лога (заполняется в ControlStep1s/ControlStep1s_AirOnly, читается из Data.cpp). */
+/* Буфер параметров для лога (заполняется в ControlStep1s, читается из Data.cpp). */
 static ControlLogPayload_t s_controlLogPayload;
 static_assert(sizeof(ControlLogPayload_t) == 113, "ControlLogPayload_t size must be 113 bytes");
 static_assert(4u + sizeof(ControlLogPayload_t) + 2u <= SERVER_TX_ITEM_SIZE - 2u, "Control log must fit TX queue");
@@ -448,7 +450,6 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          return SelectPhaseByTime(elapsedSinceSwitch_s);
      }
 
-     static void ControlStep1s_AirOnly();
      static void StepExhaustByHumidityError(float wErr);
 
      static Limits GetLimits(Phase p)
@@ -713,10 +714,6 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          // Структуры ШИМ-управления левой и правой группами ТЭНов
          SideActuators left;
          SideActuators right;
-         // Т самой холодной точки продукта на прошлом такте (автостоп по переходу через fishColdTarget_C)
-         float lastFishCold_C = 0.0f;
-         // Флаг, указывающий на наличие предыдущего такта расчёта по продукту
-         uint8_t haveLastFishHot = 0;
          // Бит0 = датчик 3, бит1 = датчик 4; смена состава сбрасывает rate_Cps.
          uint8_t prevFishEnableMask = 0;
          // Секунды подряд с неизменным составом датчиков продукта; rate_Cps — только когда окно кольца целиком из них.
@@ -734,7 +731,8 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          uint32_t airOnlySwitchRuntime_s = 0;
          uint8_t airOnlySwitchPhase = 0;
          uint32_t airOnlyRemain_s = 0;
-         // 1: текущий шаг — ControlStep1s_AirOnly (нет рабочих зондов продукта).
+         ColdProbeFallback coldProbe;
+         // Воздушное расписание активно, даже если доступен щуп для защиты.
          uint8_t airOnlyActive = 0;
      };
  
@@ -797,8 +795,7 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
        g.right.tenLeadIsSecond = 0;
        g.right.tenBothOnPrev = 0;
       g.right.tenBothOffPrev = 1;
-       g.lastFishCold_C = 0.0f;
-       g.haveLastFishHot = 0;         // флаг отсутствия последней измеренной температуры продукта.
+       g.coldProbe = {};
        g.prevFishEnableMask = 0;
        g.fishMaskStable_s = 0;
        g.rateExceedCount = 0;
@@ -1401,15 +1398,28 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          const float fish2_C = FilteredSensorT_C(kSensFish2_T);
 
          // Датчик продукта в расчёте: на шине, в алгоритме, не выпал, нет T-перехода.
-         // Если оба вне продукта (старт на воздухе) — ниже уйдём в ControlStep1s_AirOnly.
+         // Доступные щупы также ограничивают нагрев при работе по расписанию.
          const uint8_t fishEnableMask = HandleSensorAlarmsForControl();
          const bool fish1Enabled = (fishEnableMask & 1u) != 0u;
          const bool fish2Enabled = (fishEnableMask & 2u) != 0u;
+         const bool falloutPending =
+             (fish1Enabled && Sensor::IsProductFalloutPending(kSensFish1_T) != 0u) ||
+             (fish2Enabled && Sensor::IsProductFalloutPending(kSensFish2_T) != 0u);
+         const uint8_t fallenMask = (g.productFallen[0] != 0u ? 1u : 0u) |
+                                    (g.productFallen[1] != 0u ? 2u : 0u);
+         // Active сбрасывается драйвером при подтверждённой потере связи.
+         // Маску связи не объединяем с авариями выпадения в телеметрии.
+         const uint8_t offlineMask = (Sensor_array[kSensFish1_T].Active == 0u ? 1u : 0u) |
+                                     (Sensor_array[kSensFish2_T].Active == 0u ? 2u : 0u);
+         const bool coldProbeLost = g.coldProbe.Step(fishEnableMask, fallenMask | offlineMask,
+                                                     falloutPending, fish1_C, fish2_C);
+         const bool hotAvailable = g.coldProbe.HotAvailable(fishEnableMask);
+         const bool targetReached = g.coldProbe.TargetReached(fishEnableMask, falloutPending,
+                                         fish1_C, fish2_C, g_defrostParams.fishColdTarget_C);
          const uint8_t hadProductSensors = (g.prevFishEnableMask != 0u) ? 1u : 0u;
          if (fishEnableMask != g.prevFishEnableMask)
          {
              // Смена набора рабочих датчиков продукта: не считать rate_Cps от несравнимых T.
-             g.haveLastFishHot = 0;
              g.prevFishEnableMask = fishEnableMask;
              g.fishMaskStable_s = 0;
          }
@@ -1443,46 +1453,47 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
              fishCold_C = fish2_C;
              fishDelta_C = 0.0f;
          }
-        // Без рабочих датчиков продукта (в т.ч. оба ещё в воздухе) — режим «только по воздуху».
-        else
-        {
-            g.haveLastFishHot = 0;
-            if ((hadProductSensors != 0u) && (g.airOnlyFromProduct == 0u))
-            {
-                // Оба зонда выпали в середине/конце: воздушный хвост от текущей фазы, остаток = maxRuntime − runtime.
-                g.airOnlyFromProduct = 1u;
-                g.airOnlySwitchRuntime_s = g.runtimeSeconds;
-                g.airOnlySwitchPhase = s_lastPhase;
-            }
-            ControlStep1s_AirOnly();
-            return;
-        }
-
-        g.airOnlyFromProduct = 0u;
-        g.airOnlyRemain_s = 0u;
-        g.airOnlyActive = 0u;
-
-        // Автостоп по целевой T: только переход снизу вверх, и только если уже работали по продукту.
-        // После подхвата зонда из воздуха fishCold может сразу быть выше уставки — это не конец цикла.
-        // Не стопать, если сырая уже ушла вверх относительно фильтра (выпадение ещё не защёлкнуто).
-        const uint8_t falloutPending =
-            ((fish1Enabled && (Sensor::IsProductFalloutPending((unsigned char)kSensFish1_T) != 0u)) ||
-             (fish2Enabled && (Sensor::IsProductFalloutPending((unsigned char)kSensFish2_T) != 0u))) ? 1u : 0u;
-        if ((g_defrostParams.debugDisableTargetTStop == 0u) &&
-            (hadProductSensors != 0u) &&
-            (g.haveLastFishHot != 0u) &&
-            (falloutPending == 0u) &&
-            (g.lastFishCold_C < g_defrostParams.fishColdTarget_C) &&
-            (fishCold_C >= g_defrostParams.fishColdTarget_C))
-        {
-            DefrostControl_SetEnabled(0);
-            return;
-        }
-
-         // Переход по воздуху подтверждает реальная подача, а не расчётная
-         // подстановка «возврат + 2 °C» при отказе обоих датчиков подачи.
-         const Phase phase = SelectPhase(fishHot_C, fishCold_C, airIn.T_sup_avg_C,
-             airIn.okL != 0u || airIn.okR != 0u, falloutPending == 0u);
+         const bool airOnly = coldProbeLost || fishEnableMask == 0u;
+         g.airOnlyActive = airOnly ? 1u : 0u;
+         Phase phase;
+         if (airOnly)
+         {
+             const AirOnlySchedule sch = MakeAirOnlySchedule();
+             g.airOnlyRemain_s = g.runtimeSeconds < sch.endProcess_s
+                 ? sch.endProcess_s - g.runtimeSeconds : 0u;
+             if (g.airOnlyRemain_s == 0u)
+             {
+                 DefrostControl_SetEnabled(0);
+                 return;
+             }
+             if (!coldProbeLost && hadProductSensors != 0u && g.airOnlyFromProduct == 0u)
+             {
+                 // Сохраняем прежнее расписание для потери связи со всеми щупами.
+                 g.airOnlyFromProduct = 1u;
+                 g.airOnlySwitchRuntime_s = g.runtimeSeconds;
+                 g.airOnlySwitchPhase = s_lastPhase;
+             }
+             // После выпадения холодного щупа используем границы от начала цикла.
+             phase = !coldProbeLost && g.airOnlyFromProduct != 0u
+                 ? SelectPhaseAirOnlyAfterProduct(g.runtimeSeconds - g.airOnlySwitchRuntime_s,
+                     static_cast<Phase>(g.airOnlySwitchPhase))
+                 : SelectPhaseByTime(g.runtimeSeconds);
+             if (static_cast<uint8_t>(phase) < s_lastPhase)
+                 phase = static_cast<Phase>(s_lastPhase);
+         }
+         else
+         {
+             g.airOnlyFromProduct = 0u;
+             g.airOnlyRemain_s = 0u;
+             // Если выпал горячий щуп, сохраняем пересечение цели исправным холодным.
+             if (g_defrostParams.debugDisableTargetTStop == 0u && targetReached)
+             {
+                 DefrostControl_SetEnabled(0);
+                 return;
+             }
+             phase = SelectPhase(fishHot_C, fishCold_C, airIn.T_sup_avg_C,
+                 airIn.okL != 0u || airIn.okR != 0u, !falloutPending);
+         }
          const Limits lim = GetLimits(phase);
          const Targets tgt = GetTargets(phase);
  
@@ -1500,11 +1511,11 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          float heatScale01 = 1.0f;
 
          // Жёсткий потолок температуры "горячей" точки продукта.
-         if (fishHot_C >= lim.fishHotMax_C)
+         if (hotAvailable && fishHot_C >= lim.fishHotMax_C)
          {
              heatScale01 = 0.0f;
          }
-         else
+         else if (hotAvailable)
          {
              // Мягкое снижение мощности в зоне ниже лимита.
              // Если осталось менее 0.6C до лимита, то снижаем мощность нагрева.
@@ -1513,8 +1524,8 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
              heatScale01 = Clamp(x, 0.0f, 1.0f); // ограничиваем значение от 0 до 1
          }
  
-         // Ограничение по скорости прогрева "горячей" точки продукта.
-         // Скорость — по кольцу T_Average: fishHot сейчас минус fishHot тех же датчиков TQ−1 тактов назад.
+         // Ограничение по скорости прогрева продукта при доступной горячей точке.
+         // Для каждого канала сравниваем его показания в кольце T_Average через TQ−1 тактов.
          // Разность соседних секунд не годится: при шаге датчика 0.1 °C она даёт ложные 0.1 °C/с.
          // Пока окно кольца не заполнено тем же составом датчиков продукта — rate_Cps = 0, лимит не применяется.
          // Пока fishHot далеко от fishHotMax И подача далеко от supplySet — rate не режем.
@@ -1523,19 +1534,18 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          const unsigned int kRateWindow_s = (unsigned int)(TQ - 1);
          const uint8_t kRateExceedConfirm = 3u;
          uint8_t rateExceeded = 0u;
-         if ((g.fishMaskStable_s >= kRateWindow_s) && (TimeFromStart > kRateWindow_s))
+         if (hotAvailable && (g.fishMaskStable_s >= kRateWindow_s) && (TimeFromStart > kRateWindow_s))
          {
              const unsigned int tPast = TimeFromStart - kRateWindow_s;
              const float past1_C = FilteredSensorT_C(kSensFish1_T, tPast);
              const float past2_C = FilteredSensorT_C(kSensFish2_T, tPast);
-             float pastHot_C = fishHot_C;
-             if (fish1Enabled && fish2Enabled)
-                 pastHot_C = (past1_C >= past2_C) ? past1_C : past2_C;
-             else if (fish1Enabled)
-                 pastHot_C = past1_C;
-             else if (fish2Enabled)
-                 pastHot_C = past2_C;
-             rate_Cps = (fishHot_C - pastHot_C) / ((float)kRateWindow_s * kDt_s); // скорость прогрева "горячей" точки, град/сек
+             // Плавный рост на одном щупе не должен скрываться за более тёплым вторым.
+             // Предел в прошивке хранится в °C/с, в настройках сервера отображается в °C/мин.
+             const float rise1_C = fish1_C - past1_C;
+             const float rise2_C = fish2_C - past2_C;
+             const float rise_C = fish1Enabled && (!fish2Enabled || rise1_C >= rise2_C)
+                 ? rise1_C : rise2_C;
+             rate_Cps = rise_C / ((float)kRateWindow_s * kDt_s);
              const float kFishHotRateArm_C = 3.0f;   // включать rate-лимит ближе чем на 3 °C к fishHotMax
              const float kSupplySetRateArm_C = 5.0f; // или ближе чем на 5 °C к уставке подачи
              const uint8_t rateLimitArmed =
@@ -1556,8 +1566,6 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
          }
          if (rateExceeded == 0u)
              g.rateExceedCount = 0u;
-         g.lastFishCold_C = fishCold_C;
-         g.haveLastFishHot = 1;
  
          // Ограничение по неравномерности прогрева (Т поверхности - Т сердцевины).
          if (fishDelta_C > lim.fishDeltaMax_C)
@@ -1690,142 +1698,6 @@ static_assert(sizeof(DefrostEepromStorage_t) <= EEPROM::kSensorConfigAddress, "D
              /*ten2RightOn*/ ten2R_on,
              /*injOn*/       inj_on,
              /*outOn*/       out_on);
-     }
-
-     // Управление без датчиков продукта: только по T/RH подачи и возврата, фаза по времени, лимит T подачи и макс. время.
-     static void ControlStep1s_AirOnly()
-     {
-         g.airOnlyActive = 1u;
-         DefrostAirControlInputs airIn = {};
-         ComputeDefrostAirControlInputs(&airIn);
-         const float RH_ret     = DeciToRH((int16_t)Model::getCurrentVal_H(kSensReturn_T_H));
-         (void)RH_ret;
-
-         const float T_sup_avg_C = airIn.T_sup_avg_C;
-         const float w_sup_avg  = HumidityRatio_kgkg(T_sup_avg_C, airIn.RH_sup_avg);
-
-         const AirOnlySchedule sch = MakeAirOnlySchedule();
-         g.airOnlyRemain_s = (g.runtimeSeconds < sch.endProcess_s)
-             ? (sch.endProcess_s - g.runtimeSeconds) : 0u;
-
-         Phase phase;
-         if (g.airOnlyFromProduct != 0u)
-         {
-             const uint32_t elapsed =
-                 (g.runtimeSeconds >= g.airOnlySwitchRuntime_s)
-                     ? (g.runtimeSeconds - g.airOnlySwitchRuntime_s) : 0u;
-             phase = SelectPhaseAirOnlyAfterProduct(elapsed, static_cast<Phase>(g.airOnlySwitchPhase));
-         }
-         else
-         {
-             phase = SelectPhaseByTime(g.runtimeSeconds);
-         }
-         // После кратковременного восстановления и повторного отказа щупов
-         // временное расписание также не должно откатывать уже достигнутую фазу.
-         if (static_cast<uint8_t>(phase) < s_lastPhase)
-             phase = static_cast<Phase>(s_lastPhase);
-         const Limits lim  = GetLimits(phase);
-         const Targets tgt = GetTargets(phase);
-         const float w_ret_target = HumidityRatio_kgkg(airIn.T_ret_C, tgt.returnTargetRH_percent);
-
-         float heatScale01 = 1.0f;
-         if ((airIn.okL != 0u && airIn.mL > lim.supplyMax_C) || (airIn.okR != 0u && airIn.mR > lim.supplyMax_C))
-             heatScale01 = 0.0f;
-         if (airIn.okL == 0u && airIn.okR == 0u && airIn.okRet != 0u
-             && (airIn.mRet + kSupplyTInferOffsetFromReturn_C) > lim.supplyMax_C)
-             heatScale01 = 0.0f;
-         if (airIn.okL == 0u && airIn.okR == 0u && airIn.okRet == 0u)
-             heatScale01 = 0.0f;
-        if (g.airOnlyRemain_s == 0u)
-        {
-            // Хвост «только воздух» исчерпан (конец расписания фаз − время работы).
-            DefrostControl_SetEnabled(0);
-            return;
-        }
-
-         const float wErr = w_ret_target - w_sup_avg;
-         if (airIn.humidityMeasOk != 0u)
-         {
-             StepExhaustHumidityWhileRunning(airIn.T_ret_C, w_sup_avg, airIn.humidityMeasOk);
-         }
-         else
-         {
-             StopExhaustHumidity();
-         }
-
-         uint8_t inj_on = 0u;
-         float uCommon_TEN = 0.0f;
-         const float eT_common = tgt.supplySet_C - T_sup_avg_C;
-         StepCoordinatedPid(airIn, tgt.returnTargetRH_percent, tgt.supplySet_C,
-             heatScale01, &inj_on, &uCommon_TEN);
-         const float injDuty = inj_on ? 1.0f : 0.0f; // legacy log contract; requested fraction is in group 8
-         const uint8_t out_on = g.outOn ? 1 : 0;
-
-         const float eT_diff = (airIn.okL != 0u && airIn.okR != 0u) ? (airIn.mL - airIn.mR) : 0.0f;
-         float trim_TEN = g.leftRightTrimGain * eT_diff;
-         trim_TEN = Clamp(trim_TEN, -g_defrostParams.leftRightTrimMaxEq, g_defrostParams.leftRightTrimMaxEq);
-         trim_TEN *= heatScale01;
-
-         float uLeft_TEN  = Clamp(uCommon_TEN - trim_TEN, 0.0f, 2.0f);
-         float uRight_TEN = Clamp(uCommon_TEN + trim_TEN, 0.0f, 2.0f);
-
-         const uint16_t kTenMinHold_s = (g_defrostParams.tenMinHold_s >= 10u) ? g_defrostParams.tenMinHold_s : 10u;
-         float leftTen1Duty = 0.0f;
-         float leftTen2Duty = 0.0f;
-         float rightTen1Duty = 0.0f;
-         float rightTen2Duty = 0.0f;
-         uint8_t ten1L_on = 0;
-         uint8_t ten2L_on = 0;
-         uint8_t ten1R_on = 0;
-         uint8_t ten2R_on = 0;
-         StepPairTens(&g.left, uLeft_TEN, kTenMinHold_s,
-                      &leftTen1Duty, &leftTen2Duty, &ten1L_on, &ten2L_on);
-         StepPairTens(&g.right, uRight_TEN, kTenMinHold_s,
-                      &rightTen1Duty, &rightTen2Duty, &ten1R_on, &ten2R_on);
-
-         const uint8_t ventL_on = 1;
-         const uint8_t ventR_on = 1;
-
-        s_lastPhase = static_cast<uint8_t>(phase);
-        ControlLogPayload_t logPayload = {};
-        logPayload.phase = s_lastPhase;
-        logPayload.eT_common = eT_common;
-        logPayload.heatScale01 = heatScale01;
-        logPayload.uCommon_TEN = uCommon_TEN;
-        logPayload.trim_TEN = trim_TEN;
-        logPayload.uLeft_TEN = uLeft_TEN;
-        logPayload.uRight_TEN = uRight_TEN;
-        logPayload.leftTen1Duty = leftTen1Duty;
-        logPayload.leftTen2Duty = leftTen2Duty;
-        logPayload.rightTen1Duty = rightTen1Duty;
-        logPayload.rightTen2Duty = rightTen2Duty;
-
-        // Отфильтрованные температуры 6 датчиков (индексы 0..5, в °C) — первыми в логе.
-        logPayload.T_filt_C[0] = FilteredSensorT_C(0);  // defroster T,H left
-        logPayload.T_filt_C[1] = FilteredSensorT_C(1);  // defroster T,H right
-        logPayload.T_filt_C[2] = FilteredSensorT_C(2);  // defroster T,H center
-        logPayload.T_filt_C[3] = FilteredSensorT_C(3);  // fish T left
-        logPayload.T_filt_C[4] = FilteredSensorT_C(4);  // fish T right
-        logPayload.T_filt_C[5] = FilteredSensorT_C(5);  // defroster operating T
-
-        logPayload.w_sup_avg = w_sup_avg;
-        logPayload.wErr = wErr;
-        logPayload.injDuty = injDuty;
-        logPayload.pidIntegral = s_plateauResult.integral;
-        logPayload.pidDerivative = s_plateauResult.derivative;
-        logPayload.pidFeedforward = s_plateauResult.feedforward;
-        logPayload.pidWaterDuty = s_plateauResult.waterDuty;
-         logPayload.pidProportional = s_plateauResult.proportional;
-         logPayload.supplyAverage_C = T_sup_avg_C;
-        logPayload.rate_Cps = 0.0f;
-        logPayload.fishHot_C = 0.0f;
-        logPayload.fishCold_C = 0.0f;
-        taskENTER_CRITICAL(); s_controlLogPayload = logPayload; taskEXIT_CRITICAL();
-
-         ApplyOutputs(
-             ventL_on, ventR_on,
-             ten1L_on, ten2L_on, ten1R_on, ten2R_on,
-             inj_on, out_on);
      }
 
 // Бит рассогласования DO/DI вентилятора вытяжки (Vent_Out); совпадает с битом 8 в kDeviceCheckMask (ModBus.cpp).
@@ -3246,6 +3118,31 @@ uint8_t DefrostControl_IsAirOnlyMode(void)
 
 } // namespace
 
+// Передаём появившиеся и сброшенные биты одним событием завершённого такта.
+static void QueueAlarmChanges()
+{
+    static uint16_t previousDevice = 0u;
+    static uint16_t previousSensor = 0u;
+    const uint16_t device = Model::Device_AlarmFlags;
+    const uint16_t sensor = Model::Sensor_AlarmFlags;
+    if (device == previousDevice && sensor == previousSensor)
+        return;
+
+    const uint16_t changes[] = {
+        static_cast<uint16_t>(device & ~previousDevice),
+        static_cast<uint16_t>(previousDevice & ~device),
+        static_cast<uint16_t>(sensor & ~previousSensor),
+        static_cast<uint16_t>(previousSensor & ~sensor)
+    };
+    SensorEventDetail detail{};
+    memcpy(detail.sample, changes, sizeof(changes));
+    osKernelLock();
+    g_buttonEvents.PushDiagnostic(ButtonEventQueue::AlarmChanged, TimeFromStart, detail);
+    osKernelUnlock();
+    previousDevice = device;
+    previousSensor = sensor;
+}
+
  // 3. The task DataAnalysis processing data from sensors
  void DataFunc()
  {
@@ -3259,6 +3156,7 @@ uint8_t DefrostControl_IsAirOnlyMode(void)
 	// затем шаг автоматики, чтобы автоматика видела актуальное состояние ворот в этом же такте.
 	GateControl_Update1s();
 	DefrostControl_Update1s();
+	QueueAlarmChanges();
  }
 
 #ifdef __cplusplus

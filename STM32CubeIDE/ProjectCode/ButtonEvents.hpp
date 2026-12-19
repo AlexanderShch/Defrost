@@ -44,6 +44,7 @@ class ButtonEventQueue {
     }
 public:
     static constexpr uint8_t PurgeInterrupted = 5; // СТОП прервал продувку.
+    static constexpr uint8_t AlarmChanged = 6; // Изменение регистров аварий за такт.
     bool Pending() const { return count != 0; }
 
     void Push(uint8_t kind, uint32_t seconds) {
@@ -86,14 +87,22 @@ public:
     }
     // Заголовок: сессия, потери кнопок и диагностики, число ожидающих.
     // Одна запись за чтение; максимум 25+9+27 байт полезной нагрузки.
-    uint8_t ReadEvent(const uint8_t* proposed, uint8_t* out, bool extendedButtons = false) {
+    uint8_t ReadEvent(const uint8_t* proposed, uint8_t* out, bool extendedButtons = false, bool alarmEvents = false) {
         Bind(proposed);
         memcpy(out, session, 16);
         memcpy(out+16, &lostButtons, 4);
         memcpy(out+20, &lostDiagnostics, 4);
-        out[24] = count;
-        if (!count) return 25;
-        const Event& e = events[0];
+        // Старый сервер продолжает читать известные события, даже если впереди запись аварии.
+        unsigned first = count;
+        uint8_t visible = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            if (events[i].kind == AlarmChanged && !alarmEvents) continue;
+            if (first == count) first = i;
+            ++visible;
+        }
+        out[24] = visible;
+        if (visible == 0u) return 25;
+        const Event& e = events[first];
         Encode(e,out+25);
         offered = e.sequence;
         if (IsButton(e.kind)) {
@@ -107,7 +116,11 @@ public:
     }
     bool AckEvent(const uint8_t* id, uint32_t seq) {
         if (!bound || memcmp(session,id,16) || seq==0 || seq>offered) return false;
-        if (count && events[0].sequence==seq) Remove(0);
+        if (seq == offered) {
+            for (unsigned i = 0; i < count; ++i) {
+                if (events[i].sequence == seq) { Remove(i); break; }
+            }
+        }
         return true;
     }
 };
